@@ -4,7 +4,7 @@
 
 A small worker pool for Go with no dependencies: a fixed number of workers, a bounded queue, retries with backoff, and a shutdown that finishes queued work.
 
-I wrote this as a public example of how I handle bounded concurrency in Go. The production versions I've built live in client code under NDA, so this isn't copied from any of them. It's written from scratch to show the same ideas.
+I wrote this from scratch as a public example of how I handle bounded concurrency in Go. The worker pools I've built in production are in client code under NDA.
 
 ## Why a bounded queue
 
