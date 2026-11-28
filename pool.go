@@ -1,0 +1,259 @@
+// Package workerpool runs tasks on a fixed number of goroutines with a
+// bounded queue, retries with backoff, and a shutdown that drains queued work.
+//
+// The bounded queue is the point: when producers are faster than workers,
+// Submit blocks (or TrySubmit says no) instead of piling up unbounded memory.
+package workerpool
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Task is one unit of work. It should return promptly when ctx is cancelled.
+type Task func(ctx context.Context) error
+
+var (
+	// ErrClosed is returned when submitting to a pool that is shutting down.
+	ErrClosed = errors.New("workerpool: pool is closed")
+	// ErrQueueFull is returned by TrySubmit when no queue slot is free.
+	ErrQueueFull = errors.New("workerpool: queue is full")
+)
+
+// Options configures a Pool. Zero values give sensible defaults.
+type Options struct {
+	// Workers is the number of goroutines running tasks. Default 4.
+	Workers int
+	// QueueSize is how many tasks can wait for a free worker. Default Workers*2.
+	QueueSize int
+	// MaxRetries is the number of extra attempts after a failure. Default 0.
+	MaxRetries int
+	// Backoff returns the wait before retry n (n starts at 1).
+	// Default: exponential from 50ms, capped at 2s.
+	Backoff func(attempt int) time.Duration
+	// OnError is called once for each task that still fails after its retries.
+	OnError func(err error)
+}
+
+// Stats is a snapshot of the pool's counters.
+type Stats struct {
+	Submitted int64
+	Succeeded int64
+	Failed    int64
+	Retries   int64
+}
+
+// Pool runs submitted tasks on a fixed set of workers.
+type Pool struct {
+	opts   Options
+	tasks  chan Task
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+
+	mu     sync.RWMutex
+	closed bool
+
+	submitted atomic.Int64
+	succeeded atomic.Int64
+	failed    atomic.Int64
+	retries   atomic.Int64
+}
+
+// New starts a pool. Call Shutdown when done to release its goroutines.
+func New(opts Options) *Pool {
+	if opts.Workers <= 0 {
+		opts.Workers = 4
+	}
+	if opts.QueueSize <= 0 {
+		opts.QueueSize = opts.Workers * 2
+	}
+	if opts.MaxRetries < 0 {
+		opts.MaxRetries = 0
+	}
+	if opts.Backoff == nil {
+		opts.Backoff = ExponentialBackoff(50*time.Millisecond, 2*time.Second)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	p := &Pool{
+		opts:   opts,
+		tasks:  make(chan Task, opts.QueueSize),
+		ctx:    ctx,
+		cancel: cancel,
+	}
+	p.wg.Add(opts.Workers)
+	for i := 0; i < opts.Workers; i++ {
+		go p.worker()
+	}
+	return p
+}
+
+// Submit queues a task, waiting for a free slot if the queue is full.
+// It returns ctx.Err() if ctx ends first, or ErrClosed after Shutdown.
+func (p *Pool) Submit(ctx context.Context, t Task) error {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.closed {
+		return ErrClosed
+	}
+	select {
+	case p.tasks <- t:
+		p.submitted.Add(1)
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-p.ctx.Done():
+		return ErrClosed
+	}
+}
+
+// TrySubmit queues a task only if a slot is free right now.
+// It returns ErrQueueFull otherwise, so callers can shed load.
+func (p *Pool) TrySubmit(t Task) error {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.closed {
+		return ErrClosed
+	}
+	select {
+	case p.tasks <- t:
+		p.submitted.Add(1)
+		return nil
+	default:
+		return ErrQueueFull
+	}
+}
+
+// Shutdown stops accepting tasks and waits until queued and running tasks
+// finish. If ctx ends first, the context passed to running tasks is cancelled,
+// tasks still in the queue are dropped as failed, and ctx.Err() is returned
+// once the workers have stopped. Calling Shutdown more than once is safe.
+func (p *Pool) Shutdown(ctx context.Context) error {
+	p.mu.Lock()
+	if !p.closed {
+		p.closed = true
+		close(p.tasks)
+	}
+	p.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		p.wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		p.cancel()
+		return nil
+	case <-ctx.Done():
+		p.cancel()
+		<-done
+		return ctx.Err()
+	}
+}
+
+// Stats returns the current counters.
+func (p *Pool) Stats() Stats {
+	return Stats{
+		Submitted: p.submitted.Load(),
+		Succeeded: p.succeeded.Load(),
+		Failed:    p.failed.Load(),
+		Retries:   p.retries.Load(),
+	}
+}
+
+func (p *Pool) worker() {
+	defer p.wg.Done()
+	for t := range p.tasks {
+		if err := p.ctx.Err(); err != nil {
+			// Shutdown timed out: drop what is left in the queue.
+			p.fail(err)
+			continue
+		}
+		p.run(t)
+	}
+}
+
+func (p *Pool) run(t Task) {
+	for attempt := 0; ; attempt++ {
+		err := p.call(t)
+		if err == nil {
+			p.succeeded.Add(1)
+			return
+		}
+		if attempt >= p.opts.MaxRetries || isPermanent(err) || p.ctx.Err() != nil {
+			p.fail(err)
+			return
+		}
+
+		p.retries.Add(1)
+		timer := time.NewTimer(p.opts.Backoff(attempt + 1))
+		select {
+		case <-timer.C:
+		case <-p.ctx.Done():
+			timer.Stop()
+			p.fail(err)
+			return
+		}
+	}
+}
+
+// call runs the task and turns a panic into a permanent error, so one bad
+// task cannot take a worker down with it.
+func (p *Pool) call(t Task) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = Permanent(fmt.Errorf("workerpool: task panicked: %v", r))
+		}
+	}()
+	return t(p.ctx)
+}
+
+func (p *Pool) fail(err error) {
+	p.failed.Add(1)
+	if p.opts.OnError != nil {
+		p.opts.OnError(err)
+	}
+}
+
+type permanentError struct{ err error }
+
+func (e permanentError) Error() string { return e.err.Error() }
+func (e permanentError) Unwrap() error { return e.err }
+
+// Permanent marks an error as not worth retrying, for example bad input.
+func Permanent(err error) error {
+	if err == nil {
+		return nil
+	}
+	return permanentError{err: err}
+}
+
+func isPermanent(err error) bool {
+	var pe permanentError
+	return errors.As(err, &pe)
+}
+
+// ExponentialBackoff doubles the wait on each retry, starting at base and
+// never going above maxDelay.
+func ExponentialBackoff(base, maxDelay time.Duration) func(attempt int) time.Duration {
+	return func(attempt int) time.Duration {
+		if attempt < 1 {
+			attempt = 1
+		}
+		if attempt > 30 {
+			return maxDelay
+		}
+		d := base << (attempt - 1)
+		if d <= 0 || d > maxDelay {
+			return maxDelay
+		}
+		return d
+	}
+}
