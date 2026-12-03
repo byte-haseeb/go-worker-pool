@@ -17,10 +17,11 @@ An unbounded queue hides problems: when producers outrun workers, memory grows u
 
 ```go
 pool := workerpool.New(workerpool.Options{
-    Workers:    8,
-    QueueSize:  100,
-    MaxRetries: 3,                                   // retry failures up to 3 times
-    OnError:    func(err error) { log.Println(err) }, // called once per task that finally fails
+    Workers:     8,
+    QueueSize:   100,
+    MaxRetries:  3,                                    // retry failures up to 3 times
+    TaskTimeout: 5 * time.Second,                      // cancel any attempt that runs longer
+    OnError:     func(err error) { log.Println(err) }, // called once per task that finally fails
 })
 
 err := pool.Submit(ctx, func(ctx context.Context) error {
@@ -32,7 +33,7 @@ shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 defer cancel()
 _ = pool.Shutdown(shutdownCtx)
 
-fmt.Printf("%+v\n", pool.Stats()) // {Submitted Succeeded Failed Retries}
+fmt.Printf("%+v\n", pool.Stats()) // {Submitted Succeeded Failed Retries Timeouts}
 ```
 
 ## Behaviour worth knowing
@@ -41,6 +42,8 @@ fmt.Printf("%+v\n", pool.Stats()) // {Submitted Succeeded Failed Retries}
 |---|---|
 | Task returns an error | Retried up to `MaxRetries` times with exponential backoff (50ms, 100ms, ... capped at 2s by default). |
 | Error wrapped with `workerpool.Permanent(err)` | Not retried. Use it for bad input, where retrying can't help. |
+| An attempt runs longer than `TaskTimeout` | Its context is cancelled with `context.DeadlineExceeded`. If the task returns an error, that counts as a failed attempt, so it is retried with a fresh deadline and shows up in `Stats().Timeouts`. Off by default. |
+| Task ignores its context | The pool can't stop a goroutine from outside, so the task keeps its worker until it returns. Pass `ctx` to every network and database call. |
 | Task panics | Recovered and counted as a permanent failure. The worker keeps going. |
 | `Shutdown` finishes in time | Every queued task runs, then the workers exit. |
 | `Shutdown` context ends first | Running tasks get a cancelled context, tasks still in the queue are dropped as failed, and `Shutdown` returns `ctx.Err()`. |
@@ -53,7 +56,7 @@ go test -race ./...
 go test -run='^$' -bench=. ./...
 ```
 
-The tests cover bounded concurrency, retries, permanent errors, panics, a full queue, context timeouts and shutdown. CI runs them with the race detector on every push.
+The tests cover bounded concurrency, retries, permanent errors, panics, per-task timeouts, a full queue, context timeouts and shutdown. CI runs them with the race detector on every push.
 
 ## License
 

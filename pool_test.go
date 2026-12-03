@@ -237,6 +237,117 @@ func TestShutdownTimeoutCancelsRunningTasks(t *testing.T) {
 	}
 }
 
+func TestTaskTimeoutCancelsSlowTask(t *testing.T) {
+	var got error
+	p := New(Options{
+		Workers:     1,
+		TaskTimeout: 20 * time.Millisecond,
+		OnError:     func(err error) { got = err },
+	})
+	var after atomic.Int64
+	_ = p.Submit(context.Background(), func(ctx context.Context) error {
+		<-ctx.Done() // a call that hangs until its context ends
+		return ctx.Err()
+	})
+	_ = p.Submit(context.Background(), func(context.Context) error {
+		after.Add(1)
+		return nil
+	})
+	if err := p.Shutdown(context.Background()); err != nil {
+		t.Fatalf("shutdown: %v", err)
+	}
+
+	if !errors.Is(got, context.DeadlineExceeded) {
+		t.Fatalf("OnError got %v, want context.DeadlineExceeded", got)
+	}
+	if n := after.Load(); n != 1 {
+		t.Fatal("the worker was not freed after the timeout")
+	}
+	if s := p.Stats(); s.Failed != 1 || s.Succeeded != 1 || s.Timeouts != 1 {
+		t.Fatalf("unexpected stats: %+v", s)
+	}
+}
+
+func TestTimedOutAttemptIsRetriedWithFreshDeadline(t *testing.T) {
+	p := New(Options{
+		Workers:     1,
+		MaxRetries:  2,
+		Backoff:     noWait,
+		TaskTimeout: 20 * time.Millisecond,
+	})
+	var calls atomic.Int64
+	var secondStartedExpired atomic.Bool
+	_ = p.Submit(context.Background(), func(ctx context.Context) error {
+		if calls.Add(1) == 1 {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		secondStartedExpired.Store(ctx.Err() != nil)
+		return nil
+	})
+	_ = p.Shutdown(context.Background())
+
+	if n := calls.Load(); n != 2 {
+		t.Fatalf("task called %d times, want 2", n)
+	}
+	if secondStartedExpired.Load() {
+		t.Fatal("the retry started with an expired context")
+	}
+	if s := p.Stats(); s.Succeeded != 1 || s.Failed != 0 || s.Retries != 1 || s.Timeouts != 1 {
+		t.Fatalf("unexpected stats: %+v", s)
+	}
+}
+
+func TestDeadlineOnlySetWithTaskTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration
+		want    bool
+	}{
+		{"default", 0, false},
+		{"negative", -time.Second, false},
+		{"set", time.Minute, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := New(Options{Workers: 1, TaskTimeout: tc.timeout})
+			var has atomic.Bool
+			_ = p.Submit(context.Background(), func(ctx context.Context) error {
+				_, ok := ctx.Deadline()
+				has.Store(ok)
+				return nil
+			})
+			_ = p.Shutdown(context.Background())
+
+			if has.Load() != tc.want {
+				t.Fatalf("task context has a deadline: %v, want %v", has.Load(), tc.want)
+			}
+			if s := p.Stats(); s.Timeouts != 0 {
+				t.Fatalf("unexpected stats: %+v", s)
+			}
+		})
+	}
+}
+
+func TestShutdownTimeoutIsNotCountedAsTaskTimeout(t *testing.T) {
+	p := New(Options{Workers: 1, TaskTimeout: time.Minute})
+	started := make(chan struct{})
+	_ = p.Submit(context.Background(), func(ctx context.Context) error {
+		close(started)
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	<-started
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := p.Shutdown(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("got %v, want context.DeadlineExceeded", err)
+	}
+	if s := p.Stats(); s.Failed != 1 || s.Timeouts != 0 {
+		t.Fatalf("unexpected stats: %+v", s)
+	}
+}
+
 func TestExponentialBackoff(t *testing.T) {
 	ms := time.Millisecond
 	b := ExponentialBackoff(10*ms, 50*ms)

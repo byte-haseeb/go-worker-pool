@@ -35,6 +35,14 @@ type Options struct {
 	// Backoff returns the wait before retry n (n starts at 1).
 	// Default: exponential from 50ms, capped at 2s.
 	Backoff func(attempt int) time.Duration
+	// TaskTimeout limits how long one attempt of a task may run. When it
+	// passes, the context given to the task is cancelled with
+	// context.DeadlineExceeded. Each retry gets a fresh deadline.
+	// Default 0, which means no limit.
+	//
+	// The pool cannot stop a goroutine from outside, so a task that ignores
+	// its context still holds its worker until it returns.
+	TaskTimeout time.Duration
 	// OnError is called once for each task that still fails after its retries.
 	OnError func(err error)
 }
@@ -45,6 +53,8 @@ type Stats struct {
 	Succeeded int64
 	Failed    int64
 	Retries   int64
+	// Timeouts counts attempts that failed after TaskTimeout passed.
+	Timeouts int64
 }
 
 // Pool runs submitted tasks on a fixed set of workers.
@@ -62,6 +72,7 @@ type Pool struct {
 	succeeded atomic.Int64
 	failed    atomic.Int64
 	retries   atomic.Int64
+	timeouts  atomic.Int64
 }
 
 // New starts a pool. Call Shutdown when done to release its goroutines.
@@ -74,6 +85,9 @@ func New(opts Options) *Pool {
 	}
 	if opts.MaxRetries < 0 {
 		opts.MaxRetries = 0
+	}
+	if opts.TaskTimeout < 0 {
+		opts.TaskTimeout = 0
 	}
 	if opts.Backoff == nil {
 		opts.Backoff = ExponentialBackoff(50*time.Millisecond, 2*time.Second)
@@ -165,6 +179,7 @@ func (p *Pool) Stats() Stats {
 		Succeeded: p.succeeded.Load(),
 		Failed:    p.failed.Load(),
 		Retries:   p.retries.Load(),
+		Timeouts:  p.timeouts.Load(),
 	}
 }
 
@@ -204,15 +219,27 @@ func (p *Pool) run(t Task) {
 	}
 }
 
-// call runs the task and turns a panic into a permanent error, so one bad
-// task cannot take a worker down with it.
+// call runs one attempt of the task and turns a panic into a permanent error,
+// so one bad task cannot take a worker down with it. With TaskTimeout set, the
+// attempt gets its own deadline on top of the pool's context.
 func (p *Pool) call(t Task) (err error) {
+	ctx := p.ctx
+	if p.opts.TaskTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(p.ctx, p.opts.TaskTimeout)
+		defer cancel()
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			err = Permanent(fmt.Errorf("workerpool: task panicked: %v", r))
 		}
 	}()
-	return t(p.ctx)
+
+	err = t(ctx)
+	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		p.timeouts.Add(1)
+	}
+	return err
 }
 
 func (p *Pool) fail(err error) {
