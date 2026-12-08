@@ -68,6 +68,12 @@ type Pool struct {
 	mu     sync.RWMutex
 	closed bool
 
+	// pending counts tasks that are queued or running. idle is closed
+	// whenever pending is zero, so Wait can block on it.
+	pendMu  sync.Mutex
+	pending int
+	idle    chan struct{}
+
 	submitted atomic.Int64
 	succeeded atomic.Int64
 	failed    atomic.Int64
@@ -94,11 +100,14 @@ func New(opts Options) *Pool {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	idle := make(chan struct{})
+	close(idle) // nothing pending yet
 	p := &Pool{
 		opts:   opts,
 		tasks:  make(chan Task, opts.QueueSize),
 		ctx:    ctx,
 		cancel: cancel,
+		idle:   idle,
 	}
 	p.wg.Add(opts.Workers)
 	for i := 0; i < opts.Workers; i++ {
@@ -115,13 +124,18 @@ func (p *Pool) Submit(ctx context.Context, t Task) error {
 	if p.closed {
 		return ErrClosed
 	}
+	// Count the task before it can reach a worker, so a fast worker never
+	// marks it done before it was counted.
+	p.addPending()
 	select {
 	case p.tasks <- t:
 		p.submitted.Add(1)
 		return nil
 	case <-ctx.Done():
+		p.donePending()
 		return ctx.Err()
 	case <-p.ctx.Done():
+		p.donePending()
 		return ErrClosed
 	}
 }
@@ -134,13 +148,59 @@ func (p *Pool) TrySubmit(t Task) error {
 	if p.closed {
 		return ErrClosed
 	}
+	p.addPending()
 	select {
 	case p.tasks <- t:
 		p.submitted.Add(1)
 		return nil
 	default:
+		p.donePending()
 		return ErrQueueFull
 	}
+}
+
+// Wait blocks until no task is queued or running, without closing the pool,
+// so you can submit a batch, wait for it, then submit the next one. Tasks
+// that submit more tasks are covered: the new task is counted before the
+// one that submitted it finishes. It returns ctx.Err() if ctx ends first.
+//
+// If other goroutines keep submitting while you wait, Wait may never see the
+// pool empty. Use it when you control the producers.
+func (p *Pool) Wait(ctx context.Context) error {
+	p.pendMu.Lock()
+	idle := p.idle
+	p.pendMu.Unlock()
+	select {
+	case <-idle:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Pending returns how many tasks are queued or running right now.
+func (p *Pool) Pending() int {
+	p.pendMu.Lock()
+	defer p.pendMu.Unlock()
+	return p.pending
+}
+
+func (p *Pool) addPending() {
+	p.pendMu.Lock()
+	if p.pending == 0 {
+		p.idle = make(chan struct{})
+	}
+	p.pending++
+	p.pendMu.Unlock()
+}
+
+func (p *Pool) donePending() {
+	p.pendMu.Lock()
+	p.pending--
+	if p.pending == 0 {
+		close(p.idle)
+	}
+	p.pendMu.Unlock()
 }
 
 // Shutdown stops accepting tasks and waits until queued and running tasks
@@ -189,9 +249,10 @@ func (p *Pool) worker() {
 		if err := p.ctx.Err(); err != nil {
 			// Shutdown timed out: drop what is left in the queue.
 			p.fail(err)
-			continue
+		} else {
+			p.run(t)
 		}
-		p.run(t)
+		p.donePending()
 	}
 }
 

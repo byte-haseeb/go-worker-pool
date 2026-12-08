@@ -28,6 +28,9 @@ err := pool.Submit(ctx, func(ctx context.Context) error {
     return sendWebhook(ctx, event)
 })
 
+// Between batches: wait until nothing is queued or running. The pool stays open.
+_ = pool.Wait(ctx)
+
 // On shutdown: stop taking work, finish what's queued, give up after 10s.
 shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 defer cancel()
@@ -45,6 +48,7 @@ fmt.Printf("%+v\n", pool.Stats()) // {Submitted Succeeded Failed Retries Timeout
 | An attempt runs longer than `TaskTimeout` | Its context is cancelled with `context.DeadlineExceeded`. If the task returns an error, that counts as a failed attempt, so it is retried with a fresh deadline and shows up in `Stats().Timeouts`. Off by default. |
 | Task ignores its context | The pool can't stop a goroutine from outside, so the task keeps its worker until it returns. Pass `ctx` to every network and database call. |
 | Task panics | Recovered and counted as a permanent failure. The worker keeps going. |
+| `Wait(ctx)` | Returns once no task is queued or running, and leaves the pool open for more work. A task submitted from inside another task is counted before its parent finishes, so `Wait` covers it too. If other goroutines keep submitting, `Wait` may never see the pool empty. `Pending()` gives the current count. |
 | `Shutdown` finishes in time | Every queued task runs, then the workers exit. |
 | `Shutdown` context ends first | Running tasks get a cancelled context, tasks still in the queue are dropped as failed, and `Shutdown` returns `ctx.Err()`. |
 | Submit after `Shutdown` | `ErrClosed`. |
@@ -56,7 +60,7 @@ go test -race ./...
 go test -run='^$' -bench=. ./...
 ```
 
-The tests cover bounded concurrency, retries, permanent errors, panics, per-task timeouts, a full queue, context timeouts and shutdown. CI runs them with the race detector on every push.
+The tests cover bounded concurrency, retries, permanent errors, panics, per-task timeouts, waiting between batches, a full queue, context timeouts and shutdown. CI runs them with the race detector on every push.
 
 ## License
 

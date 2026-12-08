@@ -24,3 +24,24 @@ func Example() {
 	fmt.Println("sum:", total.Load(), "succeeded:", pool.Stats().Succeeded)
 	// Output: sum: 55 succeeded: 10
 }
+
+// Wait lets one pool handle several batches in a row without closing it.
+func ExamplePool_Wait() {
+	pool := workerpool.New(workerpool.Options{Workers: 3})
+	defer pool.Shutdown(context.Background())
+
+	var done atomic.Int64
+	for batch := 1; batch <= 2; batch++ {
+		for i := 0; i < 5; i++ {
+			_ = pool.Submit(context.Background(), func(ctx context.Context) error {
+				done.Add(1)
+				return nil
+			})
+		}
+		_ = pool.Wait(context.Background())
+		fmt.Println("batch", batch, "done:", done.Load())
+	}
+	// Output:
+	// batch 1 done: 5
+	// batch 2 done: 10
+}
